@@ -1176,15 +1176,19 @@ class YouTubeAutomationAgent {
     });
 
     this.app.post('/api/content/:productionId/retry', protect, async (req, res) => {
-      const bundle = await this.db.getProductionBundle(req.params.productionId);
-      if (!bundle) return res.status(404).json({ error: 'Content not found' });
-      const job = await this.startGenerationJob({
-        topic: bundle.strategy.topic || bundle.editorData.title || null,
-        style: bundle.strategy.requestedStyle || bundle.strategy.contentType || null,
-        length: bundle.strategy.requestedLengthKey || 'medium',
-        source: 'retry'
-      });
-      return res.status(202).json({ success: true, result: job });
+      try {
+        const bundle = await this.db.getProductionBundle(req.params.productionId);
+        if (!bundle) return res.status(404).json({ error: 'Content not found' });
+        const job = await this.startGenerationJob({
+          topic: bundle.strategy.topic || bundle.editorData.title || null,
+          style: bundle.strategy.requestedStyle || bundle.strategy.contentType || null,
+          length: bundle.strategy.requestedLengthKey || 'medium',
+          source: 'retry'
+        });
+        return res.status(202).json({ success: true, result: job });
+      } catch (error) {
+        return res.status(error.status || 400).json({ success: false, error: error.message });
+      }
     });
 
     this.app.get('/api/content/:productionId/asset/:kind', async (req, res) => {

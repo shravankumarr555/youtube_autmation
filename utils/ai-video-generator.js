@@ -20,6 +20,94 @@ const {
 const execFileAsync = promisify(execFile);
 const DEFAULT_OPENAI_IMAGE_MODEL = 'gpt-image-2.6-flare';
 
+const LOCAL_PALETTES = [
+  ['#0f172a', '#1e3a8a', '#38bdf8'],
+  ['#18181b', '#312e81', '#a855f7'],
+  ['#064e3b', '#0f766e', '#2dd4bf'],
+  ['#1e1b4b', '#4338ca', '#f43f5e'],
+  ['#111827', '#1f2937', '#f59e0b']
+];
+
+function escapeSvgText(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function wrapSvgLines(text, maxChars = 42, maxLines = 4) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  const lines = [];
+  let current = '';
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length <= maxChars) {
+      current = candidate;
+    } else {
+      if (current) lines.push(current);
+      current = word;
+      if (lines.length >= maxLines) break;
+    }
+  }
+  if (current && lines.length < maxLines) lines.push(current);
+  return lines.slice(0, maxLines);
+}
+
+function buildLocalBackdropSvg(index = 0) {
+  const [c1, c2, accent] = LOCAL_PALETTES[Math.abs(index) % LOCAL_PALETTES.length];
+  const cx1 = 360 + ((index * 290) % 1200);
+  const cy1 = 240 + ((index * 170) % 520);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="${c1}"/>
+      <stop offset="100%" stop-color="${c2}"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="${accent}" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1920" height="1080" fill="url(#bg)"/>
+  <circle cx="${cx1}" cy="${cy1}" r="520" fill="url(#glow)"/>
+  <circle cx="${1920 - cx1}" cy="${1080 - cy1}" r="420" fill="url(#glow)"/>
+  <g stroke="${accent}" stroke-opacity="0.08" stroke-width="2">
+    <line x1="0" y1="270" x2="1920" y2="270"/>
+    <line x1="0" y1="540" x2="1920" y2="540"/>
+    <line x1="0" y1="810" x2="1920" y2="810"/>
+    <line x1="480" y1="0" x2="480" y2="1080"/>
+    <line x1="960" y1="0" x2="960" y2="1080"/>
+    <line x1="1440" y1="0" x2="1440" y2="1080"/>
+  </g>
+</svg>`;
+}
+
+function buildSlideOverlaySvg({ heading, lines = [], badge = '', index = 0, hasBackdrop = false }) {
+  const [, , accent] = LOCAL_PALETTES[Math.abs(index) % LOCAL_PALETTES.length];
+  const titleLines = wrapSvgLines(heading, 34, 3);
+  const bodyLines = lines.flatMap(line => wrapSvgLines(line, 56, 2)).slice(0, 5);
+  const titleStartY = bodyLines.length ? 390 : 470;
+  const titleTspans = titleLines.map((line, i) =>
+    `<text x="960" y="${titleStartY + i * 82}" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="68" font-weight="700">${escapeSvgText(line)}</text>`
+  ).join('\n  ');
+  const bodyStartY = titleStartY + titleLines.length * 82 + 44;
+  const bodyTspans = bodyLines.map((line, i) =>
+    `<text x="960" y="${bodyStartY + i * 50}" text-anchor="middle" fill="#e2e8f0" font-family="Arial, sans-serif" font-size="34">${escapeSvgText(line)}</text>`
+  ).join('\n  ');
+  const badgeSvg = badge
+    ? `<rect x="780" y="210" width="360" height="48" rx="24" fill="${accent}" fill-opacity="0.22" stroke="${accent}" stroke-opacity="0.65"/><text x="960" y="242" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="22" font-weight="700">${escapeSvgText(badge)}</text>`
+    : '';
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+  ${hasBackdrop ? '' : buildLocalBackdropSvg(index).replace(/^<svg[^>]*>|<\/svg>$/g, '')}
+  <rect width="1920" height="1080" fill="#020617" fill-opacity="0.42"/>
+  ${badgeSvg}
+  ${titleTspans}
+  ${bodyTspans}
+</svg>`;
+}
+
 // Turns an image provider SDK error into one readable line that leads with the
 // fix when the cause is recognisable. @google/genai puts the raw JSON error
 // body in error.message, which is unreadable on a console.
@@ -212,6 +300,14 @@ class AIVideoGenerator {
         run: (spoken, out) => this.generatePiperTTS(spoken, out)
       });
     }
+    if (pool.length && process.platform === 'win32') {
+      pool.push({
+        id: 'windows_sapi',
+        model: 'System.Speech',
+        localFree: true,
+        run: (spoken, out) => this.generateWindowsSapiTTS(spoken, out)
+      });
+    }
 
     const pref = String(preferred || 'auto').toLowerCase();
     if (pref === 'local') {
@@ -380,6 +476,38 @@ class AIVideoGenerator {
     return outputPath;
   }
 
+  async generateWindowsSapiTTS(text, outputPath) {
+    await fs.mkdir(path.dirname(outputPath), { recursive: true });
+    const wavPath = outputPath.replace(/\.[^.]+$/, '_sapi.wav');
+    const txtPath = outputPath.replace(/\.[^.]+$/, '_sapi.txt');
+    await fs.writeFile(txtPath, String(text || ''), 'utf8');
+    const script = [
+      'Add-Type -AssemblyName System.Speech',
+      '$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer',
+      'try {',
+      '  $synth.SetOutputToWaveFile($env:SAPI_OUT)',
+      '  $content = [System.IO.File]::ReadAllText($env:SAPI_IN, [System.Text.Encoding]::UTF8)',
+      '  $synth.Speak($content)',
+      '} finally { $synth.Dispose() }'
+    ].join('; ');
+    try {
+      await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        env: { ...process.env, SAPI_IN: txtPath, SAPI_OUT: wavPath },
+        timeout: 120000
+      });
+      if (wavPath !== outputPath) {
+        await runFFmpeg(['-y', '-i', wavPath, '-c:a', 'libmp3lame', '-b:a', '192k', outputPath]);
+      } else {
+        await fs.rename(wavPath, outputPath);
+      }
+      this.logger.info('Windows local SAPI TTS fallback generation complete');
+      return outputPath;
+    } finally {
+      await fs.unlink(txtPath).catch(() => {});
+      if (wavPath !== outputPath) await fs.unlink(wavPath).catch(() => {});
+    }
+  }
+
   async generateElevenLabsTTS(text, outputPath, voiceOverride = null) {
     const voiceId = voiceOverride || this.elevenLabsVoiceId;
     const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`;
@@ -486,7 +614,7 @@ class AIVideoGenerator {
             return stockPhotos.map(item => item.localPath);
           }
         }
-        return await this.simulateVisualAssets(prompt, style, count);
+        return await this.generateLocalBackdropAssets(prompt, style, count);
       }
 
       const enhancedPrompt = this.enhanceVisualPrompt(prompt, style);
@@ -501,9 +629,37 @@ class AIVideoGenerator {
       this.logger.info(`Generated ${localPaths.length} visual assets`);
       return localPaths;
     } catch (error) {
-      this.logger.error('Visual asset generation failed:', error);
-      return await this.simulateVisualAssets(prompt, style, count);
+      this.logger.warn(`Visual asset provider unavailable (${error.message}); using local backdrop engine.`);
+      try {
+        const studioSettings = await this.getStudioMediaSettings();
+        if (this.stockBRoll?.isAvailable() && studioSettings.stockBrollEnabled) {
+          const stockPhotos = await this.stockBRoll.fetchForScenes([prompt], {
+            mediaType: 'photo',
+            orientation: 'landscape',
+            maxClips: count
+          });
+          if (stockPhotos.length) {
+            this.lastStockAssets.push(...stockPhotos);
+            return stockPhotos.map(item => item.localPath);
+          }
+        }
+      } catch (_stockError) { /* fall through to local backdrop */ }
+      return await this.generateLocalBackdropAssets(prompt, style, count);
     }
+  }
+
+  async generateLocalBackdropAssets(prompt, style, count = 1) {
+    const assetsDir = path.join(__dirname, '..', 'data', 'assets');
+    await fs.mkdir(assetsDir, { recursive: true });
+    const paths = [];
+    const baseIndex = Math.abs(String(prompt || style || '').split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0));
+    for (let i = 0; i < count; i++) {
+      const assetPath = path.join(assetsDir, `visual_local_${Date.now()}_${i}.png`);
+      const svg = buildLocalBackdropSvg(baseIndex + i);
+      await sharp(Buffer.from(svg)).png().toFile(assetPath);
+      paths.push(assetPath);
+    }
+    return paths;
   }
 
   async generateImage(prompt, imagePath) {
@@ -853,6 +1009,84 @@ class AIVideoGenerator {
     return outputPath;
   }
 
+  async launchSlideshowBrowser() {
+    const { chromium } = require('playwright');
+    const candidates = [];
+    if (process.env.PLAYWRIGHT_CHANNEL) {
+      candidates.push({ channel: process.env.PLAYWRIGHT_CHANNEL });
+    }
+    candidates.push({}, { channel: 'chrome' }, { channel: 'msedge' });
+
+    let lastError = null;
+    for (const opts of candidates) {
+      try {
+        return await chromium.launch(opts);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    this.logger.warn(`No Playwright browser available (${lastError?.message || 'launch failed'}); using Sharp SVG slide engine.`);
+    return null;
+  }
+
+  async renderSlidesWithSharp(script, visualAssets, slidesDir) {
+    await fs.mkdir(slidesDir, { recursive: true });
+    const imagePaths = [];
+    const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+    for (const asset of visualAssets || []) {
+      if (typeof asset === 'string' && imageExtensions.has(path.extname(asset).toLowerCase())) {
+        try {
+          await fs.access(asset);
+          imagePaths.push(asset);
+        } catch (_err) { /* skip missing */ }
+      }
+    }
+
+    const slideSpecs = [
+      { heading: script?.title || 'Untitled Video', lines: script?.hook?.text ? [script.hook.text] : [], badge: 'FEATURED', bgPath: imagePaths[0] || null }
+    ];
+    const sections = Array.isArray(script?.mainContent?.sections) ? script.mainContent.sections : [];
+    sections.forEach((section, idx) => {
+      const lines = [];
+      if (Array.isArray(section.items)) {
+        section.items.slice(0, 3).forEach(item => lines.push(`${item.number || ''}. ${item.title || ''}`.trim()));
+      } else if (Array.isArray(section.steps)) {
+        section.steps.slice(0, 3).forEach(step => lines.push(step.title || ''));
+      } else if (Array.isArray(section.content)) {
+        section.content.filter(l => typeof l === 'string' && l.trim()).slice(0, 2).forEach(l => lines.push(l));
+      } else if (typeof section.content === 'string') {
+        lines.push(section.content);
+      }
+      const bgPath = imagePaths.length ? imagePaths[Math.min(idx + 1, imagePaths.length - 1)] : null;
+      slideSpecs.push({ heading: section.title || `Part ${idx + 1}`, lines, badge: `SECTION ${idx + 1}`, bgPath });
+    });
+    slideSpecs.push({ heading: 'Thanks for watching', lines: ['Subscribe for more videos like this'], badge: 'OUTRO', bgPath: imagePaths[0] || null });
+
+    const stills = [];
+    for (let i = 0; i < slideSpecs.length; i++) {
+      const spec = slideSpecs[i];
+      const stillPath = path.join(slidesDir, `slide_${String(i).padStart(3, '0')}.png`);
+      const overlaySvg = buildSlideOverlaySvg({
+        heading: spec.heading,
+        lines: spec.lines,
+        badge: spec.badge,
+        index: i,
+        hasBackdrop: Boolean(spec.bgPath)
+      });
+      if (spec.bgPath) {
+        await sharp(spec.bgPath)
+          .resize(1920, 1080, { fit: 'cover' })
+          .composite([{ input: Buffer.from(overlaySvg), top: 0, left: 0 }])
+          .png()
+          .toFile(stillPath);
+      } else {
+        await sharp(Buffer.from(overlaySvg)).png().toFile(stillPath);
+      }
+      stills.push(stillPath);
+    }
+    return stills;
+  }
+
   async generateSlideshowVideo(script, visualAssets, audioPath, outputPath, options = {}) {
     this.logger.info('Creating slideshow video...');
 
@@ -860,41 +1094,44 @@ class AIVideoGenerator {
       throw new Error(ffmpegInstallHint());
     }
 
-    const { chromium } = require('playwright');
-    const browser = await chromium.launch();
+    const browser = await this.launchSlideshowBrowser();
     const slidesDir = path.join(path.dirname(outputPath), 'slides');
+    const videoPath = outputPath.replace('.mp4', '_visual.mp4');
 
     try {
-      const page = await browser.newPage();
-      await page.setViewportSize({ width: 1920, height: 1080 });
+      let stills = [];
+      if (browser) {
+        const page = await browser.newPage();
+        await page.setViewportSize({ width: 1920, height: 1080 });
 
-      // Create HTML for slideshow (only real image files can be embedded)
-      const imageAssets = await this.filterImageAssets(visualAssets);
-      await page.setContent(this.createSlideshowHTML(script, imageAssets));
+        // Create HTML for slideshow (only real image files can be embedded)
+        const imageAssets = await this.filterImageAssets(visualAssets);
+        await page.setContent(this.createSlideshowHTML(script, imageAssets));
 
-      // Freeze CSS transitions/animations so each still is captured fully rendered
-      await page.addStyleTag({ content: '* { transition: none !important; animation: none !important; }' });
-      await page.waitForTimeout(1000); // Wait for assets to load
+        // Freeze CSS transitions/animations so each still is captured fully rendered
+        await page.addStyleTag({ content: '* { transition: none !important; animation: none !important; }' });
+        await page.waitForTimeout(1000); // Wait for assets to load
 
-      // Capture ONE still per slide instead of screenshotting at 30fps —
-      // FFmpeg turns the stills into a Ken Burns motion video with crossfades.
-      const slideCount = await page.evaluate(() => document.querySelectorAll('.slide').length);
-      await fs.mkdir(slidesDir, { recursive: true });
+        // Capture ONE still per slide instead of screenshotting at 30fps —
+        // FFmpeg turns the stills into a Ken Burns motion video with crossfades.
+        const slideCount = await page.evaluate(() => document.querySelectorAll('.slide').length);
+        await fs.mkdir(slidesDir, { recursive: true });
 
-      const stills = [];
-      for (let i = 0; i < slideCount; i++) {
-        await page.evaluate((index) => {
-          document.querySelectorAll('.slide').forEach((slide, s) => {
-            slide.classList.toggle('active', s === index);
-          });
-        }, i);
+        for (let i = 0; i < slideCount; i++) {
+          await page.evaluate((index) => {
+            document.querySelectorAll('.slide').forEach((slide, s) => {
+              slide.classList.toggle('active', s === index);
+            });
+          }, i);
 
-        const stillPath = path.join(slidesDir, `slide_${String(i).padStart(3, '0')}.png`);
-        await page.screenshot({ path: stillPath });
-        stills.push(stillPath);
+          const stillPath = path.join(slidesDir, `slide_${String(i).padStart(3, '0')}.png`);
+          await page.screenshot({ path: stillPath });
+          stills.push(stillPath);
+        }
+      } else {
+        stills = await this.renderSlidesWithSharp(script, visualAssets, slidesDir);
       }
 
-      const videoPath = outputPath.replace('.mp4', '_visual.mp4');
       const duration = await this.resolveSlideshowDuration(script, audioPath);
       await this.renderSlidesToVideo(stills, duration, videoPath, {
         motionEffect: options.motionEffect || process.env.VIDEO_MOTION_EFFECT || 'kenburns'
@@ -905,7 +1142,8 @@ class AIVideoGenerator {
 
       return outputPath;
     } finally {
-      await browser.close().catch(() => {});
+      if (browser) await browser.close().catch(() => {});
+      await fs.unlink(videoPath).catch(() => {});
       await this.cleanupDirectory(slidesDir);
     }
   }
